@@ -19,6 +19,23 @@ impl std::fmt::Display for TwitterApiResponseError {
 }
 
 impl TwitterApiClient {
+    pub(super) fn from_config(
+        read: impl Fn(&str) -> Option<String>,
+    ) -> anyhow::Result<Self> {
+        let provider = read("TWITTERAPI_PROVIDER").unwrap_or_default();
+        let (name, base_url) = match provider.trim() {
+            "" | "twitterapi.io" => ("TWITTERAPI_API_KEY", None),
+            "blipbird" => (
+                "BLIPBIRD_API_KEY",
+                Some("https://api.blipbird.com".to_string()),
+            ),
+            _ => anyhow::bail!("Unknown TWITTERAPI_PROVIDER"),
+        };
+        let key = read(name).unwrap_or_default();
+        anyhow::ensure!(!key.trim().is_empty(), "Missing {name}");
+        Ok(Self::new(key.trim().to_string(), base_url))
+    }
+
     pub fn new(api_key: String, base_url: Option<String>) -> Self {
         Self {
             api_key,
@@ -32,29 +49,31 @@ impl TwitterApiClient {
         endpoint: &str,
         params: Option<std::collections::HashMap<String, String>>,
     ) -> Result<T, TwitterApiError> {
-        let client = reqwest::Client::new();
-        let mut url = format!("{}{}", self.base_url, endpoint);
-
-        // Add query parameters if provided
-        if let Some(params) = params {
-            if !params.is_empty() {
-                url.push('?');
-                let param_strings: Vec<String> = params
-                    .iter()
-                    .filter(|(_, v)| !v.is_empty())
-                    .map(|(k, v)| format!("{}={}", k, v))
-                    .collect();
-                url.push_str(&param_strings.join("&"));
-            }
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(TwitterApiError::RequestError)?;
+        let mut request = client
+            .get(format!("{}{}", self.base_url, endpoint))
+            .header("X-API-Key", &self.api_key);
+        if let Some(mut params) = params {
+            params.retain(|_, value| !value.is_empty());
+            request = request.query(&params);
         }
 
-        let response = client
-            .get(&url)
-            .header("X-API-Key", &self.api_key)
+        let response = request
             .send()
             .await
             .map_err(TwitterApiError::RequestError)?;
 
+        if response.status() == reqwest::StatusCode::GONE
+            && self.base_url == "https://api.twitterapi.io"
+        {
+            return Err(TwitterApiError::ApiError(TwitterApiResponseError {
+                error: 410,
+                message: "TwitterAPI.io shut down. Set TWITTERAPI_PROVIDER=blipbird and BLIPBIRD_API_KEY to resume reads.".into(),
+            }));
+        }
         if !response.status().is_success() {
             let error_text = response.text().await.unwrap_or_default();
 
@@ -77,6 +96,43 @@ impl TwitterApiClient {
         match serde_json::from_str::<T>(&text) {
             Ok(data) => Ok(data),
             Err(e) => Err(TwitterApiError::DeserializeError(e, text)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod provider_tests {
+    use super::TwitterApiClient;
+
+    #[test]
+    fn legacy_key_stays_on_its_origin() {
+        let client = TwitterApiClient::from_config(|name| match name {
+            "TWITTERAPI_API_KEY" => Some("legacy".into()),
+            "BLIPBIRD_API_KEY" => Some("other".into()),
+            _ => None,
+        }).unwrap();
+        assert_eq!(client.api_key, "legacy");
+        assert_eq!(client.base_url, "https://api.twitterapi.io");
+    }
+
+    #[test]
+    fn selected_provider_only_reads_its_own_key() {
+        let client = TwitterApiClient::from_config(|name| match name {
+            "TWITTERAPI_PROVIDER" => Some("blipbird".into()),
+            "BLIPBIRD_API_KEY" => Some(" new ".into()),
+            _ => panic!("unexpected credential lookup"),
+        }).unwrap();
+        assert_eq!(client.api_key, "new");
+        assert_eq!(client.base_url, "https://api.blipbird.com");
+    }
+
+    #[test]
+    fn missing_keys_and_unknown_providers_are_errors() {
+        for provider in ["", "blipbird", "other"] {
+            let result = TwitterApiClient::from_config(|name| {
+                (name == "TWITTERAPI_PROVIDER").then(|| provider.into())
+            });
+            assert!(result.is_err());
         }
     }
 }

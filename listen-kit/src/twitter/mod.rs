@@ -62,10 +62,9 @@ impl TwitterApi {
     }
 
     pub fn from_env() -> Result<Self> {
-        let client = TwitterApiClient::new(
-            std::env::var("TWITTERAPI_API_KEY").unwrap(),
-            Some("https://api.twitterapi.io".to_string()),
-        );
+        let client = TwitterApiClient::from_config(|name| {
+            std::env::var(name).ok()
+        })?;
         Ok(Self { client })
     }
 
